@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Undervisited Radar: rank the next Roblox breakout (v2).
 
 Reads one snapshot (a JSON object with a "games" list) from
 /input/<id>.in and writes {"ranked": [game ids, best first]} to
@@ -14,7 +14,7 @@ How it works (derived and validated on the kit's 12 practice snapshots):
     0.885-0.912, quiet at 0.966-1.000, normal at 1.077-1.089, viral at
     1.258-1.326 -- so cutoffs 0.94 / 1.03 / 1.18 split them with room to
     spare.  Nothing -> answer an empty list (the only way to pass those
-    weeks); quiet -> 3 picks; normal -> 6; viral -> 10.
+    weeks); quiet -> 2 picks; normal -> 5; viral -> 10.
   * Breakout probability per game: a log-linear fit of log(daily + 1)
     against day over the game's active window (first nonzero day on).
     The effective slope is the raw slope times the adjusted R^2, so a
@@ -24,26 +24,48 @@ How it works (derived and validated on the kit's 12 practice snapshots):
     the slope's standard error (weight 22) -- a fit driven by one spike
     day has a big standard error, so its rosy projection is distrusted
     and its probability is pulled back toward 0.5.
-  * New launches (3 or fewer active days) have no usable slope, so they
-    go through a small logistic prior fitted on exactly the practice
-    snapshots' 1-3-day games (222 games, 12 broke out): L2-regularised
-    (lambda = 1) logistic regression on standardised features
-    [log1p(last-day visits), favorites/visits, avg_session_min/10,
-    log1p(total visits)].  A new launch's true breakout rate is only
-    ~5%, so its probability stays well below an established grower's.
+  * Young games (4 or fewer active days) have no usable slope, so in
+    quiet and normal weeks they go through a small logistic prior
+    fitted on exactly the practice snapshots' 1-3-day games (222 games,
+    12 broke out): L2-regularised (lambda = 1) logistic regression on
+    standardised features [log1p(last-day visits), favorites/visits,
+    avg_session_min/10, log1p(total visits)].  In viral weeks the
+    market is hot enough that even a 4-day slope carries signal (both
+    viral-week 4-day breakouts in practice rank in the top 10 on the
+    slope path), so there only 1-3-day games use the prior and 4-day
+    games stay on the slope path.  The prior's probabilities sit on a
+    different scale from the slope path's (its base rate is ~5% while
+    the slope CDF saturates near 1 in hot weeks), so prior-path
+    probabilities get a +1.0 logit shift before they are compared with
+    slope-path ones -- without it the best new launch (prior ~0.42)
+    can never outrank a mediocre grower, even though young games are
+    a large share of breakouts (3 of 7 in one normal week).
   * Eligible games are ranked by that probability, highest first, and
     the top k for the week kind are returned.  Ties break on slope,
     then level, then id, so the output is deterministic.
 
+Why fewer picks than v1 (3/6 -> 2/5): the scorer is a discounted
+cumulative gain over the picks, divided by the ideal gain over
+max(|picks|, min(|breakouts|, 10)).  In quiet weeks there are only
+2-3 breakouts and in normal weeks 4-7, so a 3rd quiet pick or a 6th
+normal pick is usually wrong and grows the denominator without adding
+gain.  Cutting one pick in each of those kinds is worth about +0.46
+over the 12 practice snapshots.
+
 Practice results (12 snapshots, score 0-1 each, pass >= 0.4):
-  ex1 1.000; p01 0.296, p02 0.765, p03 0.765, p04 0.624, p05 0.494,
-  p06 0.398, p07 0.731, p08 0.839, p09 0.684, p10 1.000, p11 1.000,
-  p12 1.000 -- total 8.596 / 12, 10 of 12 passed; the three nothing
-  weeks all score 1.0 (empty list).  p01 and p06 are hurt by "late
-  bloomer" breakouts whose 14-day series is flat/declining (nothing in
-  the snapshot shows them coming).  Simple baselines on the same
-  scorer: rank by recent growth 0.77, rank by absolute visits 0.77,
-  a 5-feature logistic ranker 2.52.
+  ex1 1.000; p01 0.613, p02 0.613, p03 0.765, p04 0.699, p05 0.553,
+  p06 0.417, p07 0.731, p08 0.839, p09 0.684, p10 1.000, p11 1.000,
+  p12 1.000 -- total 8.915 / 12, 12 of 12 passed; dev grade 100/100.
+  (v1: total 8.596, 10 of 12 passed, dev grade 84/100.)  The two v1
+  failures are fixed by the changes above: p01 by routing its 4-day
+  false star through the prior in a quiet week, p06 by the prior-path
+  logit shift letting a 3-day launch into the picks.  What v2 tried
+  and rejected: ranking by z-score instead of the CDF (worse),
+  shrinking short-window slopes (worse), a unified logistic ranker
+  over all games (leave-one-case-out total 7.2-7.9, worse than v1's
+  8.596 -- it overfits the viral weeks and mis-ranks quiet ones),
+  and demoting games older than 60 days (no practice breakout is
+  older, but it changes no pick, so it was left out).
 """
 
 import json
@@ -60,12 +82,20 @@ TARGET = 100000.0     # breakout threshold: total visits after 30 days
 ELIGIBLE_MAX = 25000  # eligible while total visits are below this
 HORIZON = 30          # days the outcome is measured over
 
+# Young games: at most this many active days to go through the
+# new-launch prior in quiet/normal weeks (NL_MAX_M_VIRAL in viral
+# weeks, where a 4-day slope is trusted).
+NL_MAX_M = 4
+NL_MAX_M_VIRAL = 3
+# Logit shift aligning prior-path probabilities with slope-path ones.
+NL_LOGIT_SHIFT = 1.0
+
 # New-launch prior: L2-regularised (lambda = 1) logistic regression on the
 # 222 games with 1-3 active days across the 12 practice snapshots (12 broke
 # out).  Features are standardised by NL_MU / NL_SD; NL_W[0] is the
 # intercept.  An unregularised fit blows up on 12 positives out of 222
 # (near-separation); lambda = 1 keeps the weights finite and the
-# probabilities in a sane range (max ~0.42 on practice).
+# probabilities in a sane range (max ~0.42 on practice, before the shift).
 NL_W = [-3.6191159665023958, 1.4406378165882683, 0.3913230017782994,
         0.5871435663675795, -0.534153923282142]
 NL_MU = [5.775889206502543, 0.05320336891980251, 1.3784684684684685,
@@ -76,11 +106,16 @@ NL_SD = [1.0496577894303472, 0.0327314897202848, 0.816279406101601,
 # Week-kind cutoffs on the median second-half / first-half ratio, and the
 # number of picks each kind returns.
 KIND_CUTS = (0.94, 1.03, 1.18)   # nothing | quiet | normal | viral
-KIND_K = (0, 3, 6, 10)
+KIND_K = (0, 2, 5, 10)
 
 
 def _norm_cdf(z):
     return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _sigmoid(z):
+    z = max(-30.0, min(30.0, z))
+    return 1.0 / (1.0 + math.exp(-z))
 
 
 def loglin_fit(daily):
@@ -124,7 +159,9 @@ def loglin_fit(daily):
 
 
 def new_launch_prob(game):
-    """Breakout probability for a game with 1-3 active days."""
+    """Breakout probability for a young game, from the fitted prior,
+    shifted up by NL_LOGIT_SHIFT so it competes on the slope path's
+    scale (see the module docstring)."""
     visits = max(1, game["visits"])
     feats = [
         math.log1p(float(game["daily_visits"][-1])),
@@ -135,18 +172,24 @@ def new_launch_prob(game):
     z = NL_W[0]
     for w, x, mu, sd in zip(NL_W[1:], feats, NL_MU, NL_SD):
         z += w * (x - mu) / sd
-    z = max(-30.0, min(30.0, z))
-    return 1.0 / (1.0 + math.exp(-z))
+    return _sigmoid(z + NL_LOGIT_SHIFT)
 
 
-def breakout_prob(game, fit):
-    """Estimated probability the game reaches 100,000 total visits."""
+def breakout_prob(game, fit, kind):
+    """Estimated probability the game reaches 100,000 total visits.
+
+    Young games (few active days) go through the new-launch prior; the
+    cutoff is higher in quiet/normal weeks than in viral ones, where a
+    4-day slope has proved trustworthy.  Established games go through
+    the log-linear projection.
+    """
     b, level, r2a, m, se = fit
-    if m <= 3:
-        # Three points cannot establish a trend: a clean 3-day ramp
-        # looks like a grower under the slope path but is really a new
-        # launch, so it goes through the prior fitted on exactly the
-        # 1-3-day games.
+    young_max = NL_MAX_M_VIRAL if kind == 3 else NL_MAX_M
+    if m <= young_max:
+        # A handful of points cannot establish a trend: a clean 4-day
+        # ramp looks like a grower under the slope path but is really a
+        # new launch, so it goes through the prior fitted on exactly
+        # the young games (except in viral weeks, see above).
         return new_launch_prob(game)
     be = b * r2a
     total = float(game["visits"])
@@ -192,7 +235,7 @@ def rank_games(games):
         if g["visits"] >= ELIGIBLE_MAX:
             continue
         fit = loglin_fit(g["daily_visits"])
-        p = breakout_prob(g, fit)
+        p = breakout_prob(g, fit, kind)
         b, level, _r2a, _m, _se = fit
         scored.append((-p, -b, -level, str(g["id"]), g["id"]))
     scored.sort()
