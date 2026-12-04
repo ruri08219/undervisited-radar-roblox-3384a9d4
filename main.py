@@ -1,44 +1,49 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot (a JSON object with a "games" list) and writes an answer
-{"ranked": [game ids, best first]}.  A game is eligible when its total visits
-are below 25,000.  The hidden outcome for a game is its total visits 30 days
-after the snapshot; a game "breaks out" when that total reaches 100,000.
+Reads one snapshot (a JSON object with a "games" list) from
+/input/<id>.in and writes {"ranked": [game ids, best first]} to
+/output/<id>.out.  A game is eligible while its total visits are below
+25,000; it "breaks out" when its total reaches 100,000 within the 30
+days after the snapshot.
 
-Method (fitted and validated on the kit's 12 practice snapshots):
-  * Week kind from the median second-half / first-half daily-visits ratio
-    across ALL games in the snapshot: <0.94 means nothing breaks out
-    (answer empty), <1.03 quiet (pick 3), <1.18 normal (pick 6), else
-    viral (pick 10).  On practice this separates the four week kinds
-    cleanly (nothing 0.885-0.912, quiet 0.966-1.000, normal 1.077-1.089,
-    viral 1.258-1.325).
-  * Each eligible game gets a breakout probability.  Games with at least
-    4 days of history get a log-linear fit on log(daily visits + 1) over
-    their active window; the effective slope is the slope times the
-    adjusted R^2 (noisy fits are discounted), the level is projected 30
-    days forward with a damping factor of 0.8, and the probability is the
-    normal CDF of (log projected total - log 100,000) / sigma, where sigma
-    grows with the slope's standard error (weight 22: a fit driven by a
-    single spike day has a large standard error, so its rosy projection
-    is distrusted and its probability is pulled toward 0.5).  Games with
-    only 1-3 days of history have no usable slope -- three points cannot
-    establish a trend -- so they use a small logistic prior fitted on
-    exactly the practice snapshots' 1-3-day games (unweighted: a new
-    launch's true breakout rate is only ~5%, so its probability stays
-    well below an established grower's).
-  * Games are ranked by that probability, highest first, and the top k
-    for the week kind are returned.
+How it works (derived and validated on the kit's 12 practice snapshots):
+  * Week kind: the median second-half / first-half daily-visits ratio
+    over ALL games in the snapshot tells what kind of week this is.
+    On practice the four kinds separate cleanly -- nothing weeks sit at
+    0.885-0.912, quiet at 0.966-1.000, normal at 1.077-1.089, viral at
+    1.258-1.326 -- so cutoffs 0.94 / 1.03 / 1.18 split them with room to
+    spare.  Nothing -> answer an empty list (the only way to pass those
+    weeks); quiet -> 3 picks; normal -> 6; viral -> 10.
+  * Breakout probability per game: a log-linear fit of log(daily + 1)
+    against day over the game's active window (first nonzero day on).
+    The effective slope is the raw slope times the adjusted R^2, so a
+    noisy fit is discounted; the fitted level is projected 30 days out
+    with damping 0.8, and the probability is the normal CDF of
+    (log projected total - log 100,000) / sigma, where sigma grows with
+    the slope's standard error (weight 22) -- a fit driven by one spike
+    day has a big standard error, so its rosy projection is distrusted
+    and its probability is pulled back toward 0.5.
+  * New launches (3 or fewer active days) have no usable slope, so they
+    go through a small logistic prior fitted on exactly the practice
+    snapshots' 1-3-day games (222 games, 12 broke out): L2-regularised
+    (lambda = 1) logistic regression on standardised features
+    [log1p(last-day visits), favorites/visits, avg_session_min/10,
+    log1p(total visits)].  A new launch's true breakout rate is only
+    ~5%, so its probability stays well below an established grower's.
+  * Eligible games are ranked by that probability, highest first, and
+    the top k for the week kind are returned.  Ties break on slope,
+    then level, then id, so the output is deterministic.
 
 Practice results (12 snapshots, score 0-1 each, pass >= 0.4):
   ex1 1.000; p01 0.296, p02 0.765, p03 0.765, p04 0.624, p05 0.494,
   p06 0.398, p07 0.731, p08 0.839, p09 0.684, p10 1.000, p11 1.000,
   p12 1.000 -- total 8.596 / 12, 10 of 12 passed; the three nothing
-  weeks all score 1.0 (empty list).  The two weak weeks are p01 and p06,
-  both hurt by "late bloomer" breakouts whose 14-day series is
-  flat/declining (likely uncatchable).  Simple baselines for comparison:
-  rank by recent growth 0.77, rank by absolute visits 0.77, a 5-feature
-  logistic ranker 2.52.
+  weeks all score 1.0 (empty list).  p01 and p06 are hurt by "late
+  bloomer" breakouts whose 14-day series is flat/declining (nothing in
+  the snapshot shows them coming).  Simple baselines on the same
+  scorer: rank by recent growth 0.77, rank by absolute visits 0.77,
+  a 5-feature logistic ranker 2.52.
 """
 
 import json
@@ -47,29 +52,31 @@ import os
 import sys
 import tempfile
 
-# ---- tuned constants (from the kit's practice snapshots) ----
-DAMP = 0.8          # growth damping applied to the 30-day projection
-BASE_SIGMA = 0.7    # base log-space uncertainty of the projection
-SE_SIGMA = 22.0     # weight on the slope's standard error in the sigma:
-                    # spike-driven fits (large se) are distrusted more
-TARGET = 100000.0   # breakout threshold: total visits after 30 days
-ELIGIBLE_MAX = 25000  # a game is eligible while its visits are below this
-HORIZON = 30        # days the outcome is measured over
+# ---- constants fitted on the kit's practice snapshots ----
+DAMP = 0.8            # damping on the 30-day growth projection
+BASE_SIGMA = 0.7      # base log-space uncertainty of the projection
+SE_SIGMA = 22.0       # weight on the slope's standard error in sigma
+TARGET = 100000.0     # breakout threshold: total visits after 30 days
+ELIGIBLE_MAX = 25000  # eligible while total visits are below this
+HORIZON = 30          # days the outcome is measured over
 
-# New-launch prior: unweighted logistic regression fitted on the 222 games
-# with 1-3 days of history across the 12 practice snapshots (12 broke out).
-# Features: [log1p(last-day visits), favorites/visits, avg_session_min/10,
-#            log1p(total visits)], standardized by MU/SD below.
-NL_W = [-3.618955006466524, 1.4400415434252807, 0.39131443502410374,
-        0.5871207496142787, -0.5336185804962452]
-NL_MU = [5.775889206502543, 0.05320336891980251, 1.3784684684684678,
-         6.474354938298212]
-NL_SD = [1.0496577904303477, 0.03273149072028479, 0.816279407101601,
-         1.1574283385982336]
+# New-launch prior: L2-regularised (lambda = 1) logistic regression on the
+# 222 games with 1-3 active days across the 12 practice snapshots (12 broke
+# out).  Features are standardised by NL_MU / NL_SD; NL_W[0] is the
+# intercept.  An unregularised fit blows up on 12 positives out of 222
+# (near-separation); lambda = 1 keeps the weights finite and the
+# probabilities in a sane range (max ~0.42 on practice).
+NL_W = [-3.6191159665023958, 1.4406378165882683, 0.3913230017782994,
+        0.5871435663675795, -0.534153923282142]
+NL_MU = [5.775889206502543, 0.05320336891980251, 1.3784684684684685,
+         6.4743549382982115]
+NL_SD = [1.0496577894303472, 0.0327314897202848, 0.816279406101601,
+         1.157428337598234]
 
-# Week-kind cutoffs on the median second-half / first-half growth ratio.
+# Week-kind cutoffs on the median second-half / first-half ratio, and the
+# number of picks each kind returns.
 KIND_CUTS = (0.94, 1.03, 1.18)   # nothing | quiet | normal | viral
-KIND_K = (0, 3, 6, 10)           # picks per kind
+KIND_K = (0, 3, 6, 10)
 
 
 def _norm_cdf(z):
@@ -77,11 +84,12 @@ def _norm_cdf(z):
 
 
 def loglin_fit(daily):
-    """Log-linear fit over the active (nonzero) window of a daily series.
+    """Log-linear fit over the active window of a daily-visits series.
 
-    Returns (slope, level_at_last_day, adjusted_R2, m, slope_se) where m is
-    the number of active days.  For m <= 2 no slope is returned (the caller
-    uses the new-launch prior instead).
+    Returns (slope, level_at_last_day, adjusted_R2, active_days, slope_se).
+    The active window starts at the first nonzero day, so a game released
+    fewer than 14 days ago (leading zeros) is fitted on its real history
+    only.  With 2 or fewer active days there is no slope to fit.
     """
     first = None
     for i, v in enumerate(daily):
@@ -109,18 +117,17 @@ def loglin_fit(daily):
     sse = sum(r * r for r in resid)
     sst = sum((y - my) ** 2 for y in ys)
     r2 = 1.0 - sse / sst if sst > 0 else 0.0
-    r2a = 1.0 - (1.0 - r2) * (m - 1) / (m - 2) if m > 2 else 0.0
+    r2a = 1.0 - (1.0 - r2) * (m - 1) / (m - 2)
     r2a = max(0.0, min(1.0, r2a))
-    se = math.sqrt(sse / (m - 2) / sxx) if m > 2 and sse > 0 else 0.0
+    se = math.sqrt(sse / (m - 2) / sxx) if sse > 0 else 0.0
     return b, level, r2a, m, se
 
 
 def new_launch_prob(game):
-    """Breakout probability for a game with 1-3 days of history."""
-    daily = game["daily_visits"]
+    """Breakout probability for a game with 1-3 active days."""
     visits = max(1, game["visits"])
     feats = [
-        math.log1p(float(daily[-1])),
+        math.log1p(float(game["daily_visits"][-1])),
         game["favorites"] / visits,
         game["avg_session_min"] / 10.0,
         math.log1p(game["visits"]),
@@ -132,14 +139,14 @@ def new_launch_prob(game):
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def breakout_prob(game):
+def breakout_prob(game, fit):
     """Estimated probability the game reaches 100,000 total visits."""
-    b, level, r2a, m, se = loglin_fit(game["daily_visits"])
+    b, level, r2a, m, se = fit
     if m <= 3:
         # Three points cannot establish a trend: a clean 3-day ramp
-        # (e.g. p06 g29765, 345/464/547, outcome 17,983) looks like a
-        # grower under the slope path but is really a new launch, so it
-        # goes through the prior fitted on exactly the 1-3-day games.
+        # looks like a grower under the slope path but is really a new
+        # launch, so it goes through the prior fitted on exactly the
+        # 1-3-day games.
         return new_launch_prob(game)
     be = b * r2a
     total = float(game["visits"])
@@ -184,8 +191,9 @@ def rank_games(games):
     for g in games:
         if g["visits"] >= ELIGIBLE_MAX:
             continue
-        p = breakout_prob(g)
-        b, level, _r2a, _m, _se = loglin_fit(g["daily_visits"])
+        fit = loglin_fit(g["daily_visits"])
+        p = breakout_prob(g, fit)
+        b, level, _r2a, _m, _se = fit
         scored.append((-p, -b, -level, str(g["id"]), g["id"]))
     scored.sort()
     return [gid for _np, _nb, _nl, _sid, gid in scored[:k]]
@@ -193,14 +201,29 @@ def rank_games(games):
 
 def resolve_paths(argv):
     """Input/output paths.  The grader runs `python3 main.py` with no
-    arguments and mounts the single case at /input/<id>.in; the answer goes
-    to /output/<id>.out.  Explicit argv paths (for local testing) win."""
+    arguments and mounts the single case at /input/<id>.in; the answer
+    goes to /output/<id>.out.  The local process driver hands the case
+    over instead in MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR (the scorer
+    reads the same variables), so those win over the mount paths when
+    set.  Explicit argv paths (for local testing) win over both."""
     if len(argv) >= 3:
         return argv[1], argv[2]
     if len(argv) == 2:
         inp = argv[1]
         stem = os.path.splitext(os.path.basename(inp))[0]
         return inp, os.path.join("/output", stem + ".out")
+    in_env = os.environ.get("MAKEFUN_INPUT_DIR")
+    if in_env:
+        try:
+            names = sorted(f for f in os.listdir(in_env) if f.endswith(".in"))
+        except OSError:
+            names = []
+        if names:
+            inp = os.path.join(in_env, names[0])
+            stem = names[0][:-3]
+            out_env = os.environ.get("MAKEFUN_OUTPUT_DIR")
+            out_dir = out_env or ("/output" if os.path.isdir("/output") else "output")
+            return inp, os.path.join(out_dir, stem + ".out")
     for in_dir in ("/input", "input", "."):
         try:
             names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
