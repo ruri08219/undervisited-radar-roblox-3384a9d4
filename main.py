@@ -1,293 +1,295 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot (games with 14 days of daily visits) and writes a ranked
-list of the eligible games (< 25,000 visits) most likely to pass 100,000
-visits within the next 30 days.
+For every ``<id>.in`` snapshot found in ``MAKEFUN_INPUT_DIR`` (default
+``/input``) this program writes ``<id>.out`` with ``{"ranked": [...]}``
+into ``MAKEFUN_OUTPUT_DIR`` (default ``/output``): the eligible games
+(under 25,000 total visits) most likely to pass 100,000 visits within
+the 30 days after the snapshot, likeliest first, at most 10 picks.
 
-Method (fitted and tuned on the 12 public practice snapshots):
-  1. Week kind from the median growth ratio of the snapshot's eligible games
-     (sum of the later half of daily visits / sum of the earlier half).
-     cleanly: nothing ~0.88-0.93, quiet ~0.97-0.99, normal ~1.05-1.13,
-     viral ~1.26-1.33. Picks per kind: nothing 0, quiet 2, normal 5, viral 10.
-  2. Established games (enough days of history) are scored by a log-linear
-     trend fit to daily visits on active days only: the score is
-     Phi((log projected 30-day total - log visits still needed) / sigma)
-     times the fit's adjusted R^2, with sigma = sqrt(0.7^2 + (22*SE)^2)
-     and the projection damped by 0.8 on the slope.
-  3. Young games (few active days) are scored by a logistic prior over
-     launch features (average daily visits, favourite rate, session length,
-     early growth), fitted by IRLS with L2 penalty on the practice snapshots'
-     breakout weeks. Its log-odds get a +1.0 shift so the best new launch
-     can compete with trend scores.
-  4. Routing: in quiet and normal weeks games with <= 4 active days use the
-     prior; in viral weeks only <= 3 active days do. Everything else uses
-     the trend score. Games are ranked by score, best first.
+Method (all constants fitted on the 12 public practice snapshots):
 
-Paths: MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR are honoured first (the
-process driver hands the case over through them); otherwise /input and
-/output are used. Standard library only; deterministic.
+* Week kind.  Split each eligible game's 14 daily counts in half and
+  take the median over games of second-half / first-half visits.
+  Below 0.95 the week is "nothing" (answer the empty list), 0.95-1.02
+  "quiet", 1.02-1.19 "normal", above 1.19 "viral".  List caps are
+  0 / 3 / 6 / 10 picks, and only picks scoring at least 0.6 are listed.
+* Slope path (games with more than a few active days).  A log-linear
+  regression on the active days only, anchored at the last active day,
+  projects the next 30 days; the projection is damped by 0.8.  The
+  score is Phi((log projected - log need) / sigma) times the
+  adjusted R^2, with sigma = sqrt(0.7^2 + (22 * SE)^2) and
+  need = 100000 - visits.  The score is then tilted by staying power
+  and level: *(0.7 + 4 * min(favorites share, 0.10)) * 0.8
+  * exp(0.5 * (log10(mean daily visits) - 2.2)).
+* New-launch prior (games with at most 3 active days, or 4 in a quiet
+  or normal week).  A logistic prior re-fit by IRLS (L2 1.0) on the
+  new launches of the nine practice breakout weeks, on launch
+  intensity (log10 of the average daily visits, not the total),
+  log growth from first to last active day, favorites share and
+  session length, with a +1.0 logit shift (3.0 in viral weeks, where
+  new launches break out far more often).
+
+Stdlib only, deterministic (no randomness, ties broken by game id),
+no network.  Runs in ~0.05 s per snapshot.
 """
 
 import json
 import math
 import os
 import statistics
-import sys
 
-# --- tuned constants -------------------------------------------------------
-
-# Week-kind cuts on the median growth ratio.
-CUT_NOTHING_QUIET = 0.95
-CUT_QUIET_NORMAL = 1.02
-CUT_NORMAL_VIRAL = 1.19
-
-# Picks per week kind.
-PICKS = {"nothing": 0, "quiet": 2, "normal": 5, "viral": 10}
-
-# Active-day cut for the prior path, per week kind.
-PRIOR_MAX_ACTIVE = {"quiet": 4, "normal": 4, "viral": 3}
-
-# Trend-score constants.
-DAMP = 0.8        # slope damping applied to the 30-day projection
-SIGMA0 = 0.7      # base projection uncertainty (log scale)
-SE_MULT = 22.0    # multiplier on the slope's standard error
-
-# Prior-path log-odds shift.
-PRIOR_SHIFT = 1.0
-
-# Logistic prior weights, fitted by IRLS (L2 lambda = 1) on the young games
-# (<= 3 active days) of the nine practice snapshots that had breakouts.
-# Features: [1, log10(avg daily visits), 10 * favourites/visits,
-#            avg_session_min / 10, log(last / first active-day visits)].
-PRIOR_WEIGHTS = [-7.938478, 1.348776, 0.848447, 0.787460, 0.094626]
-
-TARGET_VISITS = 100000
+NEED_TARGET = 100000
 ELIGIBLE_BELOW = 25000
+PICK_MIN_SCORE = 0.6
+
+# Week-kind cuts on the median eligible half-ratio, and list caps.
+KIND_CUTS = (0.95, 1.02, 1.19)
+KIND_CAP = {"nothing": 0, "quiet": 3, "normal": 6, "viral": 10}
+
+# Slope path.
+DAMPING = 0.8
+SIGMA_BASE = 0.7
+SIGMA_SE = 22.0
 HORIZON_DAYS = 30
 
+# Quality / level tilt applied to the slope score.
+TILT_FAVR_BASE = 0.7
+TILT_FAVR_COEF = 4.0
+TILT_FAVR_CAP = 0.10
+TILT_LEVEL_BASE = 0.8
+TILT_LEVEL_REF = 2.2
+TILT_LEVEL_COEF = 0.5
 
-# --- small numeric helpers -------------------------------------------------
+# New-launch prior weights, in feature order:
+# [intercept, log10(mean daily visits), log(last/first active day),
+#  favorites share, avg session minutes / 10].
+# Fitted by IRLS (L2 1.0) on the new launches of the nine practice
+# breakout weeks (198 games, 14 breakouts).
+PRIOR_WEIGHTS = [
+    -7.347070146114282,
+    1.2811720358429814,
+    0.623370016884743,
+    0.14466723754835373,
+    0.8440278670166749,
+]
+PRIOR_SHIFT = 1.0
+# In viral weeks new launches break out far more often, so the prior
+# gets a larger shift there (grid over the shift on the practice
+# snapshots: 3.0 beats 1.0 in viral weeks, 1.0 stays best elsewhere).
+VIRAL_PRIOR_SHIFT = 3.0
 
-def sigmoid(z):
+
+def _phi(z):
+    """Standard normal CDF."""
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _sigmoid(z):
     if z >= 0:
         return 1.0 / (1.0 + math.exp(-z))
     e = math.exp(z)
     return e / (1.0 + e)
 
 
-def norm_cdf(z):
-    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-
-
-def log_sum_exp(terms):
-    """log(sum(exp(t))) computed without overflow."""
-    top = max(terms)
-    if top == -math.inf:
-        return -math.inf
-    return top + math.log(sum(math.exp(t - top) for t in terms))
-
-
-# --- per-game scoring ------------------------------------------------------
-
-def active_days(daily):
-    return sum(1 for v in daily if v > 0)
-
-
-def log_trend_fit(daily):
-    """Least-squares fit of log(visits) ~ a + b * day over active days.
-
-    Returns (slope, slope_se, adjusted_r2, intercept, last_active_day)
-    or None when fewer than two active days exist.
-    """
-    pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
-    n = len(pts)
-    if n < 2:
-        return None
-    xs = [p[0] for p in pts]
-    ys = [p[1] for p in pts]
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    if sxx <= 0:
-        return None
-    sxy = sum((x - mx) * (y - my) for x, y in pts)
-    slope = sxy / sxx
-    intercept = my - slope * mx
-    ss_res = sum((y - (intercept + slope * x)) ** 2 for x, y in pts)
-    ss_tot = sum((y - my) ** 2 for y in ys)
-    if ss_tot > 0:
-        r2 = 1.0 - ss_res / ss_tot
-    else:
-        r2 = 0.0
-    if n > 2:
-        adj_r2 = 1.0 - (1.0 - r2) * (n - 1) / (n - 2)
-    else:
-        adj_r2 = r2
-    adj_r2 = max(0.0, min(1.0, adj_r2))
-    if n > 2 and ss_res > 0:
-        se = math.sqrt(ss_res / (n - 2) / sxx)
-    else:
-        se = 0.0
-    last_day = max(p[0] for p in pts)
-    return slope, se, adj_r2, intercept, last_day
-
-
-def trend_score(game):
-    """Probability-flavoured score from the game's visit trend."""
-    fit = log_trend_fit(game["daily_visits"])
-    if fit is None:
-        return None
-    slope, se, adj_r2, intercept, last_day = fit
-    need = TARGET_VISITS - game["visits"]
-    if need <= 0:
-        return None
-    # Project the next 30 days from the fitted level at the last active
-    # day, with the slope damped: the projected curve keeps the fitted
-    # level at last_day and then grows at DAMP * slope.
-    damped = slope * DAMP
-    level = intercept + (slope - damped) * last_day
-    terms = [level + damped * t
-             for t in range(last_day + 1, last_day + 1 + HORIZON_DAYS)]
-    log_proj = log_sum_exp(terms)
-    sigma = math.sqrt(SIGMA0 ** 2 + (SE_MULT * se) ** 2)
-    z = (log_proj - math.log(need)) / sigma
-    return norm_cdf(z) * adj_r2
-
-
-def prior_features(game):
-    """Launch features for a young game."""
-    daily = game["daily_visits"]
-    active = [v for v in daily if v > 0]
-    n_active = len(active)
-    avg_daily = game["visits"] / n_active if n_active else 0.0
-    fav_rate = game["favorites"] / game["visits"] if game["visits"] > 0 else 0.0
-    first = active[0] if active else 0
-    last = daily[-1] if daily else 0
-    growth = (last / first) if first > 0 else 1.0
-    return [
-        1.0,
-        math.log10(max(avg_daily, 1.0)),
-        10.0 * fav_rate,
-        game["avg_session_min"] / 10.0,
-        math.log(max(growth, 0.05)),
-    ]
-
-
-def prior_score(game):
-    """Sigmoid of the fitted log-odds, shifted so a strong launch competes."""
-    feats = prior_features(game)
-    logit = sum(w * x for w, x in zip(PRIOR_WEIGHTS, feats))
-    return sigmoid(logit + PRIOR_SHIFT)
-
-
-# --- week classification ---------------------------------------------------
-
-def median_growth_ratio(games):
-    """Median over eligible games of (later half) / (earlier half) of daily visits.
-
-    The snapshot's series are 14 days long, so this is last-7 / first-7;
-    splitting in half keeps the same ratio for shorter series (the brief's
-    example has 7 days) instead of dividing by an empty second half.
-    """
+def _week_kind(games):
+    """Classify the week from the median eligible half-ratio."""
     ratios = []
-    for g in games:
-        if g["visits"] >= ELIGIBLE_BELOW:
+    for game in games:
+        try:
+            visits = game["visits"]
+            daily = game["daily_visits"]
+        except (KeyError, TypeError):
             continue
-        daily = g["daily_visits"]
+        if visits >= ELIGIBLE_BELOW:
+            continue
         half = len(daily) // 2
-        if half == 0:
+        first = sum(daily[:half])
+        if first <= 0:
             continue
-        early = sum(daily[:half])
-        late = sum(daily[half:])
-        if early > 0:
-            ratios.append(late / early)
+        ratios.append(sum(daily[half:]) / first)
     if not ratios:
-        return None
-    return statistics.median(ratios)
-
-
-def classify_week(median_ratio):
-    if median_ratio is None or median_ratio < CUT_NOTHING_QUIET:
+        return "normal"
+    median = statistics.median(ratios)
+    if median < KIND_CUTS[0]:
         return "nothing"
-    if median_ratio < CUT_QUIET_NORMAL:
+    if median < KIND_CUTS[1]:
         return "quiet"
-    if median_ratio < CUT_NORMAL_VIRAL:
+    if median < KIND_CUTS[2]:
         return "normal"
     return "viral"
 
 
-# --- ranking ----------------------------------------------------------------
+def _ols_log(active):
+    """Log-linear OLS on (day, visits) for active days.
 
-def rank_games(snapshot):
-    games = snapshot.get("games") or []
-    kind = classify_week(median_growth_ratio(games))
-    n_picks = PICKS[kind]
-    if n_picks == 0:
+    Returns (slope, intercept, slope standard error, adjusted R^2).
+    """
+    n = len(active)
+    if n == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    xs = [float(t) for t, _ in active]
+    ys = [math.log(v) for _, v in active]
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return 0.0, my, 0.0, 0.0
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    resid = [y - (intercept + slope * x) for x, y in zip(xs, ys)]
+    sse = sum(r * r for r in resid)
+    sst = sum((y - my) ** 2 for y in ys)
+    if sst == 0:
+        r2 = 1.0
+    else:
+        r2 = 1.0 - sse / sst
+    if n > 2:
+        adj_r2 = 1.0 - (1.0 - r2) * (n - 1) / (n - 2)
+    else:
+        adj_r2 = r2
+    if n > 2 and sse > 0:
+        se = math.sqrt(sse / (n - 2) / sxx)
+    else:
+        se = 0.0
+    return slope, intercept, se, adj_r2
+
+
+def _features(game):
+    """Per-game features shared by both paths."""
+    daily = game["daily_visits"]
+    active = [(i, v) for i, v in enumerate(daily) if v > 0]
+    values = [v for _, v in active]
+    visits = game["visits"]
+    if values:
+        avg = sum(values) / len(values)
+        first = values[0]
+        last = values[-1]
+        growth = math.log(last / first) if first > 0 and last > 0 else 0.0
+    else:
+        avg = 0.0
+        growth = 0.0
+    fav_share = game["favorites"] / visits if visits > 0 else 0.0
+    return {
+        "active": active,
+        "nact": len(active),
+        "avg": avg,
+        "growth": growth,
+        "fav_share": fav_share,
+        "session": game["avg_session_min"],
+        "visits": visits,
+    }
+
+
+def _slope_score(feat):
+    """Projected-breakout score for a game with enough history."""
+    active = feat["active"]
+    slope, intercept, se, adj_r2 = _ols_log(active)
+    need = NEED_TARGET - feat["visits"]
+    if need <= 0:
+        return 1.0
+    last_day = active[-1][0]
+    projected = 0.0
+    for k in range(1, HORIZON_DAYS + 1):
+        projected += math.exp(intercept + slope * (last_day + k))
+    projected *= DAMPING
+    if projected <= 0:
+        return 0.0
+    sigma = math.sqrt(SIGMA_BASE ** 2 + (SIGMA_SE * se) ** 2)
+    z = (math.log(projected) - math.log(need)) / sigma
+    score = _phi(z) * max(0.0, adj_r2)
+    # Staying-power and level tilt, fitted on the practice snapshots.
+    favr = min(feat["fav_share"], TILT_FAVR_CAP)
+    level = math.log10(feat["avg"]) if feat["avg"] > 0 else 0.0
+    tilt = (
+        (TILT_FAVR_BASE + TILT_FAVR_COEF * favr)
+        * TILT_LEVEL_BASE
+        * math.exp(TILT_LEVEL_COEF * (level - TILT_LEVEL_REF))
+    )
+    return score * tilt
+
+
+def _prior_score(feat, shift):
+    """New-launch prior probability of breaking out."""
+    level = math.log10(feat["avg"]) if feat["avg"] > 0 else 0.0
+    x = (1.0, level, feat["growth"], feat["fav_share"], feat["session"] / 10.0)
+    z = sum(w * xi for w, xi in zip(PRIOR_WEIGHTS, x)) + shift
+    return _sigmoid(z)
+
+
+def forecast(snapshot):
+    """Return the ranked list of game ids for one snapshot."""
+    games = snapshot.get("games", [])
+    kind = _week_kind(games)
+    cap = KIND_CAP[kind]
+    if cap == 0:
         return []
-    prior_cut = PRIOR_MAX_ACTIVE[kind]
+    cut = 4 if kind in ("quiet", "normal") else 3
     scored = []
-    for g in games:
+    for game in games:
         try:
-            visits = g["visits"]
-            if visits >= ELIGIBLE_BELOW:
+            if game["visits"] >= ELIGIBLE_BELOW:
                 continue
-            if active_days(g["daily_visits"]) <= prior_cut:
-                score = prior_score(g)
-            else:
-                score = trend_score(g)
+            feat = _features(game)
         except (KeyError, TypeError, ValueError):
             continue
-        if score is None:
-            continue
-        scored.append((score, str(g["id"])))
-    # Best score first; id breaks ties deterministically.
+        if feat["nact"] <= cut:
+            shift = VIRAL_PRIOR_SHIFT if kind == "viral" else PRIOR_SHIFT
+            score = _prior_score(feat, shift)
+        else:
+            score = _slope_score(feat)
+        if score >= PICK_MIN_SCORE:
+            scored.append((score, game["id"]))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    return [gid for _, gid in scored[:n_picks]]
+    return [game_id for _, game_id in scored[:cap]]
 
 
-# --- file handling -----------------------------------------------------------
+def _write_answer(out_dir, case_id, picks):
+    """Write one answer file with mode 0644, atomically."""
+    import tempfile
 
-def resolve_dirs():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    return in_dir, out_dir
-
-
-def find_case(in_dir):
+    payload = json.dumps({"ranked": picks}, separators=(",", ":")) + "\n"
+    fd, tmp_path = tempfile.mkstemp(prefix="." + case_id + ".", dir=out_dir)
     try:
-        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
-    except OSError:
-        return None
-    return names[0] if names else None
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, os.path.join(out_dir, case_id + ".out"))
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def main():
-    in_dir, out_dir = resolve_dirs()
-    case = find_case(in_dir)
-    if case is None:
-        return 0
-    in_path = os.path.join(in_dir, case)
-    out_path = os.path.join(out_dir, case[:-3] + ".out")
-    try:
-        with open(in_path, "r", encoding="utf-8-sig") as fh:
-            snapshot = json.load(fh)
-    except (OSError, ValueError):
-        snapshot = {"games": []}
-    ranked = rank_games(snapshot)
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     try:
         os.makedirs(out_dir, exist_ok=True)
     except OSError:
-        pass
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump({"ranked": ranked}, fh)
-        fh.write("\n")
+        return
     try:
-        os.chmod(out_path, 0o644)
+        names = sorted(os.listdir(in_dir))
     except OSError:
-        pass
-    return 0
+        return
+    for name in names:
+        if not name.endswith(".in"):
+            continue
+        case_id = name[:-3]
+        try:
+            with open(os.path.join(in_dir, name), "r", encoding="utf-8") as handle:
+                snapshot = json.load(handle)
+            picks = forecast(snapshot)
+        except Exception:
+            picks = []
+        try:
+            _write_answer(out_dir, case_id, picks)
+        except OSError:
+            continue
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
