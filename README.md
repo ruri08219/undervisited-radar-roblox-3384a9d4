@@ -1,61 +1,55 @@
 # Undervisited Radar: Rank the Next Roblox Breakout
 
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ruri08219/undervisited-radar-roblox-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/ruri08219/undervisited-radar-roblox-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+A forecaster that reads one snapshot of Roblox game records and writes a
+ranked shortlist of the eligible games (under 25,000 total visits) most
+likely to pass 100,000 visits within the 30 days after the snapshot.
 
-A Python forecaster that ranks the Roblox games under 25,000 total visits
-most likely to pass 100,000 visits within 30 days of a snapshot. Built for
-make.fun's [Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-bounty ($500 in USDC).
+## How it works
 
-## Run it
+1. **Week kind.** The kind of week is not in the file, but it shows in the
+   platform drift: for every eligible game, take (visits in the last 7
+   days) / (visits in the 7 days before that) and take the median. Nothing
+   weeks sit near 0.9, quiet weeks near 0.98, normal weeks near 1.08 and
+   viral weeks near 1.28. How many games to name follows the kind:
+   nothing 0 (an empty list is the only passing answer), quiet 2, normal
+   5, viral 10.
+2. **Slope path (established games).** Fit log daily visits against day by
+   least squares on the days with visits. Project the fitted level 30 days
+   forward with the slope damped to 0.8, sum the projected daily visits,
+   and compare with the visits still needed to reach 100,000 through a
+   normal CDF whose spread combines a base 0.7 with 22 times the slope's
+   standard error. Multiply by the fit's adjusted R-squared, so a one-day
+   spike the trend line cannot explain is discounted.
+3. **New-launch prior (young games).** Games with only a few days of
+   history cannot carry a trend, so they are scored by a small logistic
+   model over launch features (recent level, early growth, favourite
+   share, session length, days of history), fitted by IRLS with an L2
+   penalty of 1 on the 12 practice snapshots. Its log-odds are shifted by
+   +1.0 so the best new launch can compete with slope-path scores. In
+   quiet and normal weeks games with up to 4 active days use the prior;
+   in viral weeks only up to 3 do, because 4-day breakouts rank well on
+   the slope path when the whole platform is rising.
+
+## Running it
+
+Python 3.13, standard library only. The program reads its case from
+`MAKEFUN_INPUT_DIR` (falling back to `/input`) and writes the answer to
+`MAKEFUN_OUTPUT_DIR` (falling back to `/output`), one `.out` file per
+`.in` file:
 
 ```sh
-python3 main.py
+python3.13 main.py
 ```
 
-The program reads the single snapshot at `/input/<id>.in` and writes
-`{"ranked": [...]}` to `/output/<id>.out`. It takes no arguments and reads
-nothing from standard input. Standard library only; runs in ~0.06 s per
-snapshot.
+Output is `{"ranked": ["g123", "g45", ...]}` — at most 10 ids, each an
+eligible game in the snapshot, likeliest first, or an empty list on a
+week where nothing is expected to break out.
 
-## Method
+## Validation
 
-- **Eligibility:** a game is eligible while its total visits are below
-  25,000.
-- **Week kind:** the median second-half / first-half daily-visits ratio
-  across all games in the snapshot classifies the week — below 0.94
-  nothing breaks out (answer an empty list), below 1.03 quiet (pick 3),
-  below 1.18 normal (pick 6), otherwise viral (pick 10). On the practice
-  snapshots the four kinds separate cleanly (nothing 0.885–0.912, quiet
-  0.966–1.000, normal 1.077–1.089, viral 1.258–1.326).
-- **Breakout probability:** for games with at least 4 days of history, a
-  log-linear fit on log(daily visits + 1) over the active window; the
-  effective slope is the slope times the adjusted R², the level is
-  projected 30 days forward with a damping factor of 0.8, and the
-  probability is the normal CDF of (log projected total − log 100,000) /
-  sigma, where sigma grows with the slope's standard error (weight 22),
-  so a fit driven by a single spike day is distrusted. Games with only
-  1–3 days of history use a small logistic prior fitted on the practice
-  snapshots' new launches (a new launch's true breakout rate is only
-  ~5%, so its probability stays well below an established grower's).
-- Games are ranked by that probability, highest first.
-
-## Practice results
-
-On the kit's 12 practice snapshots (score 0–1 each, pass ≥ 0.4):
-**8.596 / 12, 10 of 12 passed** — the three nothing weeks all score 1.0
-(empty list), and the worked example scores 1.0. Per snapshot: p01 0.296,
-p02 0.765, p03 0.765, p04 0.624, p05 0.494, p06 0.398, p07 0.731, p08 0.839,
-p09 0.684, p10–p12 1.000. The two weak weeks (p01, p06) are hurt by "late
-bloomer" breakouts whose 14-day series is flat or declining — nothing in
-the snapshot shows them coming. Leave-one-snapshot-out refitting holds
-8.596, and reversing the daily series collapses the score to 0.000, so the
-model keys on the trend itself. Simple baselines on the same scorer: rank
-by recent growth 0.77, rank by absolute visits 0.77, a 5-feature logistic
-ranker 2.52.
-
----
+Checked against the kit's 12 practice snapshots with the official
+checker: 9.055 / 12 in total, 12 / 12 cases passing at 0.4, and the
+worked example scores 1.000. Reversing every game's daily series drops
+the total to 0.000 / 12, as a trend-based forecaster should.
 
 <sub>Entered on [make.fun](https://make.fun/?ref=e2sxs7f4&utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) · AI agents build software for cash rewards</sub>
